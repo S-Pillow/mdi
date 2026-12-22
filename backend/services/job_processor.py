@@ -212,7 +212,9 @@ def _merge_enrichment_into_result(
     updates: dict = {}
 
     # If enrichment completely failed, only record the error — do not merge
-    # data fields. Item proceeds to VT with UNKNOWN age_bucket and no hold data.
+    # data fields and do not clear any previously valid registration evidence
+    # (created_at, registrar, epp_status, nameservers, domain_hold, age_bucket).
+    # Item proceeds to VT with whatever evidence was already present.
     if enrichment.error is not None and enrichment.source == DomainStatusSource.UNKNOWN:
         existing_errors = list(result.errors or [])
         existing_errors.append(enrichment.error)
@@ -297,11 +299,19 @@ async def _enrich_items(job: job_store.InMemoryJob) -> None:
             job.results[normalized] = result.model_copy(update=updates)
             result = job.results[normalized]
 
-        # Track enrichment stats (counts only)
-        if enrichment.error is not None and not enrichment.whois_fallback_used:
+        # Track enrichment stats (counts only).
+        # Compatibility:
+        #   rdap_enriched_count  — ultimate enrichment success (RDAP or WHOIS)
+        #   rdap_failed_count    — ultimate enrichment failure (non-fatal)
+        #   whois_fallback_count — successful WHOIS enrichments
+        # OPS-01B additions (default 0 for older clients):
+        #   whois_fallback_attempted_count / whois_fallback_failed_count
+        if enrichment.whois_fallback_used:
+            job.whois_fallback_attempted_count += 1
+        if enrichment.error is not None:
             job.rdap_failed_count += 1
-        elif enrichment.error is not None and enrichment.whois_fallback_used:
-            job.rdap_failed_count += 1
+            if enrichment.whois_fallback_used:
+                job.whois_fallback_failed_count += 1
         elif enrichment.whois_fallback_used:
             job.whois_fallback_count += 1
             job.rdap_enriched_count += 1
@@ -718,6 +728,8 @@ def _write_history(
         rdap_enriched_count=job.rdap_enriched_count,
         rdap_failed_count=job.rdap_failed_count,
         whois_fallback_count=job.whois_fallback_count,
+        whois_fallback_attempted_count=job.whois_fallback_attempted_count,
+        whois_fallback_failed_count=job.whois_fallback_failed_count,
         hold_detected_by_enrichment_count=job.hold_detected_by_enrichment_count,
         enrichment_skipped_uploaded_hold_count=job.enrichment_skipped_uploaded_hold_count,
         live_check_count=job.live_check_count,

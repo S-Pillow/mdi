@@ -626,6 +626,8 @@ def _job_metadata(job: InMemoryJob) -> Dict[str, Any]:
         "rdap_enriched_count": job.rdap_enriched_count,
         "rdap_failed_count": job.rdap_failed_count,
         "whois_fallback_count": job.whois_fallback_count,
+        "whois_fallback_attempted_count": job.whois_fallback_attempted_count,
+        "whois_fallback_failed_count": job.whois_fallback_failed_count,
         "live_check_count": job.live_check_count,
         "live_check_skipped_count": job.live_check_skipped_count,
         "live_check_error_count": job.live_check_error_count,

@@ -35,14 +35,25 @@ def _run(coro):
     """Run a coroutine in a new event loop (mirrors the pattern in test_jobs_submit.py)."""
     return asyncio.run(coro)
 
-from models import AgeBucket, DomainHoldType, DomainStatusSource, InputType, MdiProcessingStatus
+from models import (
+    AgeBucket,
+    DomainHold,
+    DomainHoldType,
+    DomainStatusSource,
+    InputType,
+    MdiProcessingStatus,
+    MdiResultItem,
+)
 from services import domain_enrichment
 from services.domain_enrichment import (
     EnrichmentResult,
+    WhoisQueryResult,
+    _classify_whois_exception,
     _coerce_epp_status_list,
     _parse_rdap_response,
     _parse_retry_after,
     _parse_whois_result,
+    _should_skip_rdap_for_tld,
     _whois_query_sync,
     enrich_domain,
     extract_registered_domain,
@@ -426,13 +437,14 @@ class TestWhoisQuerySyncStatuses:
             # Force re-import path: call through the function which imports whois internally
             result = _whois_query_sync("qbooksbc.us")
 
-        assert result is not None
-        assert "clientHold" in result["status"]
-        assert "clientDeleteProhibited" in result["status"]
-        assert len(result["status"]) == 5
-        assert all("http" not in s.lower() for s in result["status"])
+        assert result.ok is True
+        assert result.data is not None
+        assert "clientHold" in result.data["status"]
+        assert "clientDeleteProhibited" in result.data["status"]
+        assert len(result.data["status"]) == 5
+        assert all("http" not in s.lower() for s in result.data["status"])
 
-        parsed = _parse_whois_result(result, "qbooksbc.us")
+        parsed = _parse_whois_result(result.data, "qbooksbc.us")
         assert parsed.domain_hold.has_hold is True
         assert DomainHoldType.CLIENT_HOLD in parsed.domain_hold.hold_types
 
@@ -446,8 +458,9 @@ class TestWhoisQuerySyncStatuses:
         with patch.dict("sys.modules", {"whois": MagicMock(query=MagicMock(return_value=_WhoisObj()))}):
             result = _whois_query_sync("held.example")
 
-        assert result is not None
-        assert result["status"] == ["clientHold"]
+        assert result.ok is True
+        assert result.data is not None
+        assert result.data["status"] == ["clientHold"]
 
     def test_rdap_404_whois_multi_status_hold_detected(self):
         mock_404 = _make_rdap_response(404)
@@ -639,9 +652,17 @@ class TestEnrichDomain:
             result = _run(enrich_domain("broken.com"))
 
         assert result.error is not None
-        assert result.error.code == "whois_failed"
+        assert result.error.code in {
+            "whois_failed",
+            "whois_empty_response",
+            "whois_timeout",
+            "whois_rate_limited",
+            "whois_parse_failed",
+        }
+        assert "whois_" in (result.error.message or "")
         assert result.source == DomainStatusSource.UNKNOWN
         assert result.domain_hold.has_hold is False
+        assert result.whois_fallback_used is True
 
     def test_enrichment_result_has_no_hold_when_no_status(self):
         rdap_data = _make_rdap_200(statuses=[])
@@ -1065,8 +1086,9 @@ class TestRdapRateLimiter:
 
         assert result.source == DomainStatusSource.UNKNOWN
         assert result.error is not None
-        assert result.error.code == "whois_failed"
+        assert result.error.code == "whois_empty_response"
         assert result.domain_hold.has_hold is False
+        assert result.whois_fallback_used is True
 
     def test_rdap_acquire_slot_is_called_before_initial_request(self):
         """
@@ -1130,3 +1152,240 @@ class TestRdapRateLimiter:
             f"Expected acquire→request→acquire→request, got {call_order}"
         )
         assert result.source == DomainStatusSource.RDAP
+
+
+# ── OPS-01B: .US WHOIS reliability + failure classification ───────────────────
+
+class TestOps01bUsWhoisReliability:
+    """Offline fixtures for OPS-01B corrective behavior."""
+
+    def test_us_tld_skips_rdap_bootstrap(self):
+        assert _should_skip_rdap_for_tld("example.us") is True
+        assert _should_skip_rdap_for_tld("sub.example.us") is True
+        assert _should_skip_rdap_for_tld("example.com") is False
+        assert _should_skip_rdap_for_tld("example.club") is False
+
+    def test_us_rdap_not_called_whois_success(self):
+        """ .US RDAP 404 path is bypassed; WHOIS succeeds once. """
+        whois_dict = _make_whois_dict(registrar="GoDaddy", status=["clientTransferProhibited"])
+        rdap_mock = AsyncMock(side_effect=AssertionError("RDAP must not be called for .US"))
+
+        with (
+            patch.object(domain_enrichment, "_rdap_request", new=rdap_mock),
+            patch.object(domain_enrichment, "_whois_query_sync", return_value=whois_dict) as whois_mock,
+        ):
+            result = _run(enrich_domain("held-example.us"))
+
+        assert result.source == DomainStatusSource.WHOIS
+        assert result.whois_fallback_used is True
+        assert result.error is None
+        assert result.registrar == "GoDaddy"
+        whois_mock.assert_called_once_with("held-example.us")
+        rdap_mock.assert_not_called()
+
+    def test_us_whois_timeout_classified(self):
+        timed_out = WhoisQueryResult(
+            failure_kind="timeout",
+            failure_detail="TimeoutError: WHOIS timed out",
+        )
+        with patch.object(domain_enrichment, "_whois_query_sync", return_value=timed_out):
+            result = _run(enrich_domain("slow.us"))
+
+        assert result.error is not None
+        assert result.error.code == "whois_timeout"
+        assert "whois_timeout" in result.error.message
+        assert result.whois_fallback_used is True
+        assert result.source == DomainStatusSource.UNKNOWN
+
+    def test_whois_rate_limit_classified(self):
+        limited = WhoisQueryResult(
+            failure_kind="rate_limited",
+            failure_detail="WhoisException: rate limit exceeded",
+        )
+        mock_404 = _make_rdap_response(404)
+        with (
+            patch.object(domain_enrichment, "_rdap_request", new=AsyncMock(return_value=mock_404)),
+            patch.object(domain_enrichment, "_whois_query_sync", return_value=limited),
+        ):
+            result = _run(enrich_domain("throttled.example"))
+
+        assert result.error is not None
+        assert result.error.code == "whois_rate_limited"
+        assert result.whois_fallback_used is True
+
+    def test_empty_whois_response_classified(self):
+        empty = WhoisQueryResult(
+            failure_kind="empty_response",
+            failure_detail="WHOIS returned no usable registration fields",
+        )
+        mock_404 = _make_rdap_response(404)
+        with (
+            patch.object(domain_enrichment, "_rdap_request", new=AsyncMock(return_value=mock_404)),
+            patch.object(domain_enrichment, "_whois_query_sync", return_value=empty),
+        ):
+            result = _run(enrich_domain("empty.example"))
+
+        assert result.error is not None
+        assert result.error.code == "whois_empty_response"
+
+    def test_whois_parse_failure_classified(self):
+        kind, detail = _classify_whois_exception(ValueError("FailedParsingWhois: bad date"))
+        assert kind == "parse_failed"
+        parsed = WhoisQueryResult(failure_kind=kind, failure_detail=detail)
+        mock_404 = _make_rdap_response(404)
+        with (
+            patch.object(domain_enrichment, "_rdap_request", new=AsyncMock(return_value=mock_404)),
+            patch.object(domain_enrichment, "_whois_query_sync", return_value=parsed),
+        ):
+            result = _run(enrich_domain("badparse.example"))
+
+        assert result.error is not None
+        assert result.error.code == "whois_parse_failed"
+
+    def test_club_rdap_success_no_whois(self):
+        rdap_data = _make_rdap_200(registrar="Global Domain Group LLC")
+        mock_200 = _make_rdap_response(200, rdap_data)
+        whois_mock = MagicMock(side_effect=AssertionError("WHOIS must not run on RDAP 200"))
+
+        with (
+            patch.object(domain_enrichment, "_rdap_request", new=AsyncMock(return_value=mock_200)),
+            patch.object(domain_enrichment, "_whois_query_sync", whois_mock),
+        ):
+            result = _run(enrich_domain("valorex.club"))
+
+        assert result.source == DomainStatusSource.RDAP
+        assert result.registrar == "Global Domain Group LLC"
+        assert result.whois_fallback_used is False
+        assert result.error is None
+        whois_mock.assert_not_called()
+
+    def test_standard_gtld_rdap_success(self):
+        rdap_data = _make_rdap_200()
+        mock_200 = _make_rdap_response(200, rdap_data)
+        with patch.object(domain_enrichment, "_rdap_request", new=AsyncMock(return_value=mock_200)):
+            result = _run(enrich_domain("example.com"))
+
+        assert result.source == DomainStatusSource.RDAP
+        assert result.error is None
+        assert result.whois_fallback_used is False
+
+    def test_missing_registration_fields_from_rdap(self):
+        data = _make_rdap_200()
+        data["events"] = []
+        data["entities"] = []
+        data["status"] = []
+        data["nameservers"] = []
+        mock_200 = _make_rdap_response(200, data)
+        with patch.object(domain_enrichment, "_rdap_request", new=AsyncMock(return_value=mock_200)):
+            result = _run(enrich_domain("sparse.com"))
+
+        assert result.source == DomainStatusSource.RDAP
+        assert result.created_at is None
+        assert result.registrar is None
+        assert result.error is None
+
+    def test_registration_hold_detection_via_whois(self):
+        whois_dict = _make_whois_dict(status=["clientHold", "clientTransferProhibited"])
+        with patch.object(domain_enrichment, "_whois_query_sync", return_value=whois_dict):
+            result = _run(enrich_domain("held.us"))
+
+        assert result.domain_hold.has_hold is True
+        assert DomainHoldType.CLIENT_HOLD in result.domain_hold.hold_types
+        assert result.source == DomainStatusSource.WHOIS
+
+    def test_failed_refresh_preserves_existing_registration_evidence(self):
+        from models import MdiError
+        from services.job_processor import _merge_enrichment_into_result
+
+        existing = datetime(2019, 5, 1, tzinfo=timezone.utc)
+        result = MdiResultItem(
+            input_original="keep.us",
+            input_normalized="keep.us",
+            input_type=InputType.DOMAIN,
+            position=1,
+            processing_status=MdiProcessingStatus.PENDING,
+            created_at=existing,
+            age_bucket=AgeBucket.MATURE,
+            registrar="Existing Registrar",
+            epp_status=["clientTransferProhibited"],
+            nameservers=["ns1.keep.us"],
+        )
+        failed = EnrichmentResult(
+            registered_domain="keep.us",
+            source=DomainStatusSource.UNKNOWN,
+            domain_hold=DomainHold(
+                has_hold=False,
+                hold_types=[DomainHoldType.NONE],
+                source=DomainStatusSource.NOT_CHECKED,
+            ),
+            error=MdiError(
+                code="whois_timeout",
+                message="timeout",
+                source="domain_enrichment",
+                retriable=True,
+            ),
+            whois_fallback_used=True,
+        )
+        updates = _merge_enrichment_into_result(result, failed)
+        assert "created_at" not in updates
+        assert "registrar" not in updates
+        assert "epp_status" not in updates
+        assert "nameservers" not in updates
+        assert "age_bucket" not in updates
+        assert "domain_hold" not in updates
+        assert len(updates.get("errors", [])) == 1
+        assert updates["errors"][0].code == "whois_timeout"
+
+    def test_whois_fallback_counters_attempt_success_failure(self):
+        import time
+        from services.job_store import InMemoryJob
+        from services.job_processor import _enrich_items
+
+        job = InMemoryJob(
+            job_id="ops01b-counters",
+            submitted_at=time.time(),
+            status="running",
+        )
+        for domain, pos in (("good-example.us", 1), ("fail-example.us", 2), ("rdap.com", 3)):
+            item = MdiResultItem(
+                input_original=domain,
+                input_normalized=domain,
+                input_type=InputType.DOMAIN,
+                position=pos,
+                processing_status=MdiProcessingStatus.PENDING,
+            )
+            job.results[domain] = item
+            job.item_order.append(domain)
+
+        ok_whois = _make_whois_dict(registrar="OK Reg")
+        fail_whois = WhoisQueryResult(
+            failure_kind="timeout",
+            failure_detail="TimeoutError: timed out",
+        )
+        rdap_data = _make_rdap_200()
+
+        def whois_side_effect(domain: str):
+            if domain == "good-example.us":
+                return ok_whois
+            if domain == "fail-example.us":
+                return fail_whois
+            raise AssertionError(f"unexpected WHOIS for {domain}")
+
+        async def rdap_side_effect(url: str, client):
+            if ".com" in url:
+                return _make_rdap_response(200, rdap_data)
+            raise AssertionError(f"RDAP should not run for {url}")
+
+        with (
+            patch.object(domain_enrichment, "_whois_query_sync", side_effect=whois_side_effect),
+            patch.object(domain_enrichment, "_rdap_request", new=AsyncMock(side_effect=rdap_side_effect)),
+        ):
+            _run(_enrich_items(job))
+
+        assert job.whois_fallback_attempted_count == 2  # good + fail .us
+        assert job.whois_fallback_count == 1  # good-example.us success
+        assert job.whois_fallback_failed_count == 1  # fail-example.us
+        assert job.rdap_enriched_count == 2  # WHOIS success + rdap.com RDAP
+        assert job.rdap_failed_count == 1  # fail-example.us
+        assert job.results["good-example.us"].registrar == "OK Reg"
+        assert job.results["rdap.com"].registrar == "Test Registrar LLC"

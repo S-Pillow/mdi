@@ -210,17 +210,91 @@ def _coerce_epp_status_list(raw: Any) -> List[str]:
     return cleaned
 
 
-def _whois_query_sync(domain: str) -> Optional[Dict[str, Any]]:
+@dataclass(frozen=True)
+class WhoisQueryResult:
+    """Structured WHOIS outcome for enrichment (no raw WHOIS body)."""
+
+    data: Optional[Dict[str, Any]] = None
+    failure_kind: Optional[str] = None
+    # Sanitized operator-facing detail — never includes raw WHOIS text or contacts.
+    failure_detail: Optional[str] = None
+
+    @property
+    def ok(self) -> bool:
+        return self.data is not None and self.failure_kind is None
+
+
+_WHOIS_FAILURE_CODES = {
+    "timeout": "whois_timeout",
+    "rate_limited": "whois_rate_limited",
+    "empty_response": "whois_empty_response",
+    "parse_failed": "whois_parse_failed",
+    "not_found": "whois_failed",
+    "command_failed": "whois_failed",
+    "unexpected": "whois_failed",
+}
+
+
+def _classify_whois_exception(exc: BaseException) -> tuple[str, str]:
+    """Map library/CLI exceptions to (failure_kind, sanitized_detail)."""
+    name = type(exc).__name__
+    msg = str(exc) or name
+    # Keep detail short and free of response bodies.
+    detail = f"{name}: {msg}"[:180]
+
+    lowered = f"{name} {msg}".lower()
+    if "timeout" in lowered:
+        return "timeout", detail
+    if "quota" in lowered or "rate" in lowered or "limit" in lowered:
+        return "rate_limited", detail
+    if "parse" in lowered or "dateformat" in lowered or "failedparsing" in lowered:
+        return "parse_failed", detail
+    if "commandfailed" in lowered or "command failed" in lowered:
+        return "command_failed", detail
+    if "private" in lowered or "restricted" in lowered:
+        return "empty_response", detail
+    return "unexpected", detail
+
+
+def _whois_data_is_empty(data: Dict[str, Any]) -> bool:
+    """True when WHOIS returned an object/dict with no usable enrichment fields."""
+    cd = data.get("creation_date")
+    registrar = data.get("registrar")
+    status = data.get("status") or []
+    ns = data.get("name_servers") or []
+    return cd is None and not registrar and not status and not ns
+
+
+def _normalize_whois_query_result(raw: Any) -> WhoisQueryResult:
+    """Accept WhoisQueryResult, legacy dict, or None from mocks/helpers."""
+    if isinstance(raw, WhoisQueryResult):
+        return raw
+    if raw is None:
+        return WhoisQueryResult(
+            failure_kind="empty_response",
+            failure_detail="WHOIS returned no domain object",
+        )
+    if isinstance(raw, dict):
+        if _whois_data_is_empty(raw):
+            return WhoisQueryResult(
+                failure_kind="empty_response",
+                failure_detail="WHOIS returned no usable registration fields",
+            )
+        return WhoisQueryResult(data=raw)
+    return WhoisQueryResult(
+        failure_kind="unexpected",
+        failure_detail=f"Unexpected WHOIS helper return type: {type(raw).__name__}",
+    )
+
+
+def _whois_query_sync(domain: str) -> WhoisQueryResult:
     """
     Single mockable, blocking WHOIS entry point.
 
-    Returns a normalized dict with keys:
-      creation_date: datetime or None
-      registrar: str or None
-      status: List[str]
-      name_servers: List[str]
+    Returns WhoisQueryResult with either normalized data keys:
+      creation_date, registrar, status, name_servers
+    or a classified failure_kind (no raw WHOIS body).
 
-    Returns None if the lookup fails or the domain is not found.
     Intended to be called via asyncio.run_in_executor (blocking I/O).
 
     Status collection prefers ``w.statuses`` (full multi-status list from
@@ -232,7 +306,14 @@ def _whois_query_sync(domain: str) -> Optional[Dict[str, Any]]:
 
         w = whois_lib.query(domain)
         if w is None:
-            return None
+            logger.info(
+                "WHOIS empty/not-found for %s (library returned None)",
+                domain,
+            )
+            return WhoisQueryResult(
+                failure_kind="not_found",
+                failure_detail="WHOIS library returned no domain object",
+            )
 
         # Normalize creation_date (may be datetime, list, or None)
         cd = getattr(w, "creation_date", None)
@@ -251,15 +332,32 @@ def _whois_query_sync(domain: str) -> Optional[Dict[str, Any]]:
             ns = list(ns)
         ns = [n.lower().rstrip(".") for n in ns if n]
 
-        return {
+        data = {
             "creation_date": cd,
             "registrar": getattr(w, "registrar", None),
             "status": status_list,
             "name_servers": ns,
         }
+        if _whois_data_is_empty(data):
+            logger.info(
+                "WHOIS empty usable fields for %s",
+                domain,
+            )
+            return WhoisQueryResult(
+                failure_kind="empty_response",
+                failure_detail="WHOIS returned no usable registration fields",
+            )
+        return WhoisQueryResult(data=data)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("WHOIS query failed for %s: %s", domain, exc)
-        return None
+        kind, detail = _classify_whois_exception(exc)
+        # Prefer INFO so production journals retain failure class without raw WHOIS.
+        logger.info(
+            "WHOIS query failed for %s kind=%s detail=%s",
+            domain,
+            kind,
+            detail,
+        )
+        return WhoisQueryResult(failure_kind=kind, failure_detail=detail)
 
 
 # ── Domain extraction ─────────────────────────────────────────────────────────
@@ -426,13 +524,28 @@ def _parse_whois_result(
     )
 
 
-def _whois_failed_message(registered_domain: str) -> str:
-    """Operator-facing message when RDAP and WHOIS both fail for a registrable domain."""
+def _whois_failed_message(
+    registered_domain: str,
+    *,
+    failure_kind: Optional[str] = None,
+    failure_detail: Optional[str] = None,
+) -> str:
+    """Operator-facing message when RDAP and/or WHOIS fail for a registrable domain."""
+    kind = failure_kind or "unexpected"
+    detail = failure_detail or "upstream lookup returned no usable domain data"
     return (
-        f"RDAP/WHOIS lookup failed for registrable domain {registered_domain}; "
-        "no registrar or creation date was returned. "
-        "URL path/subdomain normalization succeeded; upstream lookup returned no usable domain data."
+        f"RDAP/WHOIS lookup failed for registrable domain {registered_domain} "
+        f"(whois_{kind}); {detail}. "
+        "URL path/subdomain normalization succeeded; no registrar or creation date was returned."
     )
+
+
+def _should_skip_rdap_for_tld(registered_domain: str) -> bool:
+    """
+    .US domains consistently miss via rdap.org (HTTP 404) in production evidence;
+    skip that bootstrap and use WHOIS directly to avoid wasted RDAP quota/latency.
+    """
+    return registered_domain.lower().endswith(".us")
 
 
 # ── WHOIS fallback ────────────────────────────────────────────────────────────
@@ -444,12 +557,21 @@ async def _whois_fallback(registered_domain: str) -> EnrichmentResult:
     """
     try:
         loop = asyncio.get_running_loop()
-        result_dict = await loop.run_in_executor(None, _whois_query_sync, registered_domain)
+        raw = await loop.run_in_executor(None, _whois_query_sync, registered_domain)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("WHOIS executor error for %s: %s", registered_domain, exc)
-        result_dict = None
+        kind, detail = _classify_whois_exception(exc)
+        logger.info(
+            "WHOIS executor error for %s kind=%s detail=%s",
+            registered_domain,
+            kind,
+            detail,
+        )
+        raw = WhoisQueryResult(failure_kind=kind, failure_detail=detail)
 
-    if result_dict is None:
+    outcome = _normalize_whois_query_result(raw)
+    if not outcome.ok or outcome.data is None:
+        kind = outcome.failure_kind or "unexpected"
+        code = _WHOIS_FAILURE_CODES.get(kind, "whois_failed")
         return EnrichmentResult(
             registered_domain=registered_domain,
             source=DomainStatusSource.UNKNOWN,
@@ -459,13 +581,17 @@ async def _whois_fallback(registered_domain: str) -> EnrichmentResult:
                 source=DomainStatusSource.NOT_CHECKED,
             ),
             error=_enrichment_error(
-                "whois_failed",
-                _whois_failed_message(registered_domain),
+                code,
+                _whois_failed_message(
+                    registered_domain,
+                    failure_kind=kind,
+                    failure_detail=outcome.failure_detail,
+                ),
             ),
             whois_fallback_used=True,
         )
 
-    return _parse_whois_result(result_dict, registered_domain)
+    return _parse_whois_result(outcome.data, registered_domain)
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -475,20 +601,29 @@ async def enrich_domain(registered_domain: str) -> EnrichmentResult:
     Look up enrichment data for a registered domain.
 
     Strategy:
+      0. .US domains: skip rdap.org bootstrap (observed permanent 404s) and use
+         WHOIS directly — one query, no uncontrolled retries.
       1. Acquire RDAP rate-limit slot (1.1 s minimum gap via _rdap_acquire_slot).
-      2. RDAP via rdap.org (primary).
+      2. RDAP via rdap.org (primary for non-.US).
          - 200: parse and return.
          - 404: domain not in RDAP → WHOIS fallback.
          - 429: read Retry-After header (or default 5 s), wait, retry once.
            If retry still 429 or error → WHOIS fallback.
          - 5xx / timeout / network error: WHOIS fallback.
-      3. WHOIS (fallback).
+      3. WHOIS (fallback / .US primary).
          - Failure: return EnrichmentResult with error set.
 
     Returns:
         EnrichmentResult with all available fields populated.
         Never raises — all error paths return a result with error set.
     """
+    if _should_skip_rdap_for_tld(registered_domain):
+        logger.info(
+            "Skipping rdap.org for .US domain %s — using WHOIS directly",
+            registered_domain,
+        )
+        return await _whois_fallback(registered_domain)
+
     rdap_url = f"https://rdap.org/domain/{registered_domain}"
 
     try:
