@@ -49,6 +49,7 @@ _AGGREGATION_FIELD_KEYS = frozenset({
     "operation", "items_attempted", "items_completed", "quota_blocked_count",
     "errors_count", "held_skipped_count", "rdap_enriched_count", "rdap_failed_count",
     "whois_fallback_count", "whois_fallback_attempted_count", "whois_fallback_failed_count",
+    "whois_direct_count", "whois_direct_attempted_count", "whois_direct_failed_count",
     "live_check_count", "live_check_skipped_count",
     "live_check_error_count", "refresh_count", "scan_requested_count",
     "scan_completed_count", "scan_failed_count", "auto_rescan_attempted_count",
@@ -333,6 +334,9 @@ def build_current_job_summary(job: Optional[InMemoryJob]) -> Dict[str, Any]:
         "whois_fallback_count": job.whois_fallback_count,
         "whois_fallback_attempted_count": job.whois_fallback_attempted_count,
         "whois_fallback_failed_count": job.whois_fallback_failed_count,
+        "whois_direct_count": job.whois_direct_count,
+        "whois_direct_attempted_count": job.whois_direct_attempted_count,
+        "whois_direct_failed_count": job.whois_direct_failed_count,
         "live_check_count": job.live_check_count,
         "live_check_skipped_count": job.live_check_skipped_count,
         "live_check_error_count": job.live_check_error_count,
@@ -477,6 +481,13 @@ def _aggregate_mdi_triage_metrics(
         "whois_fallback_failed_count": int(
             _sum_field(mdi_records, "whois_fallback_failed_count")
         ),
+        "whois_direct_count": int(_sum_field(mdi_records, "whois_direct_count")),
+        "whois_direct_attempted_count": int(
+            _sum_field(mdi_records, "whois_direct_attempted_count")
+        ),
+        "whois_direct_failed_count": int(
+            _sum_field(mdi_records, "whois_direct_failed_count")
+        ),
         "live_check_count": int(_sum_field(mdi_records, "live_check_count")),
         "live_check_skipped_count": int(_sum_field(mdi_records, "live_check_skipped_count")),
         "live_check_error_count": int(_sum_field(mdi_records, "live_check_error_count")),
@@ -523,6 +534,9 @@ def _empty_mdi_triage_summary() -> Dict[str, Any]:
         "whois_fallback_count": None,
         "whois_fallback_attempted_count": None,
         "whois_fallback_failed_count": None,
+        "whois_direct_count": None,
+        "whois_direct_attempted_count": None,
+        "whois_direct_failed_count": None,
         "live_check_count": None,
         "live_check_skipped_count": None,
         "live_check_error_count": None,

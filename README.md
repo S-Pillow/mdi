@@ -14,7 +14,8 @@ MDI is a **production-capable** analyst tool (not a shell or placeholder). It:
 - Runs **quota-free** input validation, upload preview, and quota/runtime **estimate**
 - Runs **VirusTotal checks only after explicit job submission** (`Run MDI Check`)
 - Skips VT and live checks for **held domains** (`clientHold` / `serverHold` from upload or enrichment)
-- Enriches registered domains via **RDAP/WHOIS** (age, registrar, hold context)
+- Enriches registered domains via **RDAP/WHOIS** (age, registrar, hold context).
+  `.US` uses direct WHOIS; other TLDs use RDAP with WHOIS fallback.
 - Runs **live URL checks** for eligible **flagged** items during job processing
 - Classifies results into **triage cards**, a priority-sorted **results table**, and a **detail drawer**
 - Provides a per-row **More Actions** menu (export evidence, refresh, request scan)
@@ -39,12 +40,15 @@ flowchart TD
 
     D --> E{Already on hold?}
     E -- Yes --> F[HELD → done]
-    E -- No --> G[RDAP lookup]
+    E -- No --> G{.US domain?}
+    G -- Yes --> I[Direct WHOIS]
+    G -- No --> R[RDAP lookup]
 
-    G --> H{RDAP failed?}
-    H -- Yes --> I[WHOIS fallback]
+    R --> H{RDAP failed?}
+    H -- Yes --> I2[WHOIS fallback]
     H -- No --> J{Hold found?}
     I --> J
+    I2 --> J
 
     J -- Yes --> K[HELD → done]
     J -- No --> L[VT lookup]

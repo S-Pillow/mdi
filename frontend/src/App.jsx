@@ -389,7 +389,15 @@ function inferClientCategory(code, source) {
   return 'unknown'
 }
 
-const ENRICHMENT_LOOKUP_ERROR_CODES = new Set(['whois_failed', 'enrichment_error', 'rdap_failed'])
+const ENRICHMENT_LOOKUP_ERROR_CODES = new Set([
+  'whois_failed',
+  'whois_timeout',
+  'whois_rate_limited',
+  'whois_empty_response',
+  'whois_parse_failed',
+  'enrichment_error',
+  'rdap_failed',
+])
 
 function hasPreservedEnrichmentMetadata(row) {
   if (!row) return false
@@ -1193,7 +1201,7 @@ function DashboardPanel({ open, id, data, loading, error, activeWindow, onWindow
                       <div className="dashboard-card"><span className="dashboard-card-label">Unknown/Error %</span><span className="dashboard-card-value">{dashPct(win.unknown_error_percent)}</span></div>
                       <div className="dashboard-card"><span className="dashboard-card-label">Held %</span><span className="dashboard-card-value">{dashPct(win.held_percent)}</span></div>
                       <div className="dashboard-card"><span className="dashboard-card-label">Live checks</span><span className="dashboard-card-value">{dashFmt(win.live_check_count)}</span></div>
-                      <div className="dashboard-card"><span className="dashboard-card-label">RDAP/WHOIS</span><span className="dashboard-card-value">{dashFmt((win.rdap_enriched_count ?? 0) + (win.whois_fallback_count ?? 0))}</span></div>
+                      <div className="dashboard-card"><span className="dashboard-card-label">RDAP/WHOIS</span><span className="dashboard-card-value">{dashFmt(win.rdap_enriched_count)}</span></div>
                       <div className="dashboard-card"><span className="dashboard-card-label">Auto-rescan attempts</span><span className="dashboard-card-value">{dashFmt(win.auto_rescan_attempted_count)}</span></div>
                     </div>
                   </section>

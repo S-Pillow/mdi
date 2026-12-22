@@ -98,6 +98,9 @@ def serialize_job(job: "job_store.InMemoryJob") -> Dict[str, Any]:  # type: igno
         "whois_fallback_count": job.whois_fallback_count,
         "whois_fallback_attempted_count": job.whois_fallback_attempted_count,
         "whois_fallback_failed_count": job.whois_fallback_failed_count,
+        "whois_direct_count": job.whois_direct_count,
+        "whois_direct_attempted_count": job.whois_direct_attempted_count,
+        "whois_direct_failed_count": job.whois_direct_failed_count,
         "hold_detected_by_enrichment_count": job.hold_detected_by_enrichment_count,
         "enrichment_skipped_uploaded_hold_count": job.enrichment_skipped_uploaded_hold_count,
         # MDI-12 live-check counters (metadata-only — counts survive recovery)
@@ -165,6 +168,9 @@ def deserialize_job(data: Dict[str, Any]) -> "job_store.InMemoryJob":  # type: i
         whois_fallback_count=int(data.get("whois_fallback_count", 0)),
         whois_fallback_attempted_count=int(data.get("whois_fallback_attempted_count", 0)),
         whois_fallback_failed_count=int(data.get("whois_fallback_failed_count", 0)),
+        whois_direct_count=int(data.get("whois_direct_count", 0)),
+        whois_direct_attempted_count=int(data.get("whois_direct_attempted_count", 0)),
+        whois_direct_failed_count=int(data.get("whois_direct_failed_count", 0)),
         hold_detected_by_enrichment_count=int(data.get("hold_detected_by_enrichment_count", 0)),
         enrichment_skipped_uploaded_hold_count=int(data.get("enrichment_skipped_uploaded_hold_count", 0)),
         # MDI-12 live-check counters — default 0 for jobs persisted before MDI-12

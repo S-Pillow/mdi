@@ -548,6 +548,7 @@ Prior deploy notes (MDI-54A backend-only, MDI-49, VTFIX-02G/02I) remain in secti
 | MDI-69C | Spaced RDAP/WHOIS hold variant detection + WHOIS/RDAP failure message clarity — **merged, backend-deployed, no-quota deploy verified, Option A live-smoke-accepted, closed** |
 | MDI-70 | `.vu` WHOIS/RDAP enrichment failure-pattern discovery — **docs-only known-limitation recorded, closed** (no code/provider change; provider-check not run) |
 | MDI-71 | CSV/XLSX 12-column export contract (`domain`, `reported_abuse`) — **merged, backend-deployed, export-smoke-accepted, closed** |
+| OPS-01B / OPS-01C | `.US` WHOIS reliability restoration + GitHub reconciliation — **implementation on feature branch; draft PR / release prep only — not deployed, not production-verified, not operator-accepted** |
 
 MDI-57A commit on `main`: `f886ceb8` (fix url pending analysis quota behavior).
 
@@ -1865,6 +1866,7 @@ Old frontend backups accumulate. Prune only after an agreed stabilization window
 | Pending URL rows require operator-initiated Refresh Report / Refresh Pending; no automatic promotion on job rerun | Acceptable — by design; prevents hidden quota consumption |
 | Refresh 404 on pending URL does not auto-submit | Acceptable — by design |
 | `.vu` WHOIS/RDAP enrichment may fail under the current provider stack (MDI-70) | **Acceptable known limitation** — discovery 2026-07-13. MDI correctly normalizes `.vu` URLs and subdomains to the registrable domain (`extract_registered_domain`), but `rdap.org` returned **404** for inspected `.vu` apex domains and the current WHOIS library (`whois==1.20240129.2` via `whois.query`) treats `.vu` as private/minimal registry behavior rather than a useful fallback. MDI records `whois_failed`, leaves registrar/created/EPP/age/hold unavailable, and continues VT-based triage when applicable. This does **not** mean URL parsing failed and does **not** prove the domain is unregistered. MDI-69C message wording is sufficient for analyst clarity. Jobs: `b49bd4a8-…` (5 `.vu` failures), `3266a499-…` (3 `.vu` failures, pre–MDI-69C wording). Domains: `orlvexa.vu`, `paperlessinvite.vu`, `specialinvitation.vu`, `ceucx.vu`, `seasonallydeevent.vu`, `kavlix.vu`. No timeout/outage/parser-body evidence for these failures. No `.vu` fallback provider approved; no code change from discovery alone. Optional provider-check required before any provider/fallback implementation. |
+| Intermittent `.US` WHOIS empty/`None` under load (OPS-01B/C) | **Open / mitigated, not root-cause closed** — operator jobs after OPS-01 showed `whois_failed` when RDAP 404 was followed by WHOIS returning no object; same domains could succeed on later isolated retest. Correction skips unsuccessful rdap.org for `.US`, classifies failures, paces direct WHOIS, and separates counters. **Root cause of intermittent empty WHOIS was not reproduced offline.** Not marked deployed/operator-accepted until an authorized release completes. |
 
 ## 11. Future Backlog / Non-Blocking Items
 

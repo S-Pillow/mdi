@@ -5,6 +5,10 @@ Populates enrichment fields for a registered domain:
   created_at, age_bucket, registrar, epp_status, nameservers, domain_hold.
 
 Lookup strategy:
+  0. .US registered domains (including locality suffixes such as *.ok.us):
+     skip rdap.org (observed permanent 404s) and use WHOIS directly.
+     Pace via _whois_acquire_slot (same 1.1 s gap) so bulk .US input does not
+     burst WHOIS after losing the incidental RDAP limiter pacing.
   1. RDAP primary  — GET https://rdap.org/domain/{registered_domain}
      - Rate-limited: minimum 1.1 s between requests (_rdap_acquire_slot).
      - 200: parse and return.
@@ -12,13 +16,16 @@ Lookup strategy:
      - 429: read Retry-After header (or default 5 s), wait, retry once only.
        If retry also 429/error → WHOIS fallback.
      - 5xx / network / timeout: try WHOIS fallback.
-  2. WHOIS fallback — blocking call in thread executor.
+  2. WHOIS fallback — blocking call in thread executor (one query; no retries).
      - Failure: return partial EnrichmentResult with error; item continues to VT.
 
-Rate-limit design (rdap.org):
+Rate-limit design (rdap.org + local WHOIS pacing):
   - rdap.org allows ~10 requests per 10 seconds (≈ 1 req/s).
   - MDI enforces a 1.1 s minimum gap between RDAP requests via _rdap_acquire_slot().
-  - _rdap_acquire_slot() is a single mockable entry point for tests.
+  - Direct .US WHOIS uses _whois_acquire_slot() with the same 1.1 s gap (MDI-local
+    only — not a cross-application WHOIS quota).
+  - Non-.US WHOIS fallback retains prior RDAP-slot pacing from the failed RDAP attempt.
+  - Both acquire helpers are mockable entry points for tests.
   - The per-job domain cache (_enrich_items in job_processor) avoids repeat lookups.
 
 Hold detection:
@@ -91,6 +98,12 @@ _RDAP_RETRY_AFTER_MAX_SECONDS: float = 60.0
 # Module-level timestamp of last RDAP call (seconds, monotonic)
 _rdap_last_call_ts: float = 0.0
 
+# Minimum interval between direct WHOIS queries (MDI-local pacing; mirrors RDAP gap)
+_WHOIS_MIN_INTERVAL_SECONDS: float = 1.1
+
+# Module-level timestamp of last direct WHOIS call (seconds, monotonic)
+_whois_last_call_ts: float = 0.0
+
 
 # ── Rate limiter ──────────────────────────────────────────────────────────────
 
@@ -112,6 +125,23 @@ async def _rdap_acquire_slot() -> None:
     if gap > 0:
         await asyncio.sleep(gap)
     _rdap_last_call_ts = _time.monotonic()
+
+
+async def _whois_acquire_slot() -> None:
+    """
+    Mockable MDI-local WHOIS pacing for direct WHOIS paths (.US).
+
+    Enforces _WHOIS_MIN_INTERVAL_SECONDS between direct WHOIS attempts so bulk
+    .US jobs do not lose the pacing previously provided by the RDAP limiter.
+    Not a cross-application WHOIS quota.
+    """
+    global _whois_last_call_ts
+    import time as _time
+    now = _time.monotonic()
+    gap = _WHOIS_MIN_INTERVAL_SECONDS - (now - _whois_last_call_ts)
+    if gap > 0:
+        await asyncio.sleep(gap)
+    _whois_last_call_ts = _time.monotonic()
 
 
 def _parse_retry_after(headers: Any, fallback: float) -> float:
@@ -163,7 +193,10 @@ class EnrichmentResult:
         )
     )
     error: Optional[MdiError] = None
+    # True when WHOIS ran after an RDAP attempt failed/was unavailable.
     whois_fallback_used: bool = False
+    # True when WHOIS ran as the primary path (e.g. .US skip-rdap.org).
+    whois_direct_used: bool = False
 
 
 # ── Mockable entry points ─────────────────────────────────────────────────────
@@ -485,11 +518,14 @@ def _parse_rdap_response(data: Dict[str, Any], registered_domain: str) -> Enrich
 def _parse_whois_result(
     result_dict: Dict[str, Any],
     registered_domain: str,
+    *,
+    direct: bool = False,
 ) -> EnrichmentResult:
     """
     Build an EnrichmentResult from a normalized WHOIS result dict.
 
     result_dict keys: creation_date, registrar, status (List[str]), name_servers (List[str]).
+    Set direct=True for primary WHOIS (.US); False for RDAP→WHOIS fallback.
     """
     created_at: Optional[datetime] = result_dict.get("creation_date")
 
@@ -520,7 +556,8 @@ def _parse_whois_result(
         nameservers=nameservers,
         domain_hold=domain_hold,
         error=None,
-        whois_fallback_used=True,
+        whois_fallback_used=not direct,
+        whois_direct_used=direct,
     )
 
 
@@ -542,18 +579,30 @@ def _whois_failed_message(
 
 def _should_skip_rdap_for_tld(registered_domain: str) -> bool:
     """
-    .US domains consistently miss via rdap.org (HTTP 404) in production evidence;
-    skip that bootstrap and use WHOIS directly to avoid wasted RDAP quota/latency.
+    True for legitimate .US registered domains, including locality second-level
+    names already reduced to eTLD+1 (e.g. example.us, city.ok.us).
+
+    Uses the public-suffix-aware suffix from tldextract so only real .US
+    registrations match (not unrelated hostnames that merely contain "us").
     """
-    return registered_domain.lower().endswith(".us")
+    extracted = tldextract.extract(registered_domain.lower().rstrip("."))
+    suffix = (extracted.suffix or "").lower()
+    return suffix == "us" or suffix.endswith(".us")
 
 
-# ── WHOIS fallback ────────────────────────────────────────────────────────────
+# ── WHOIS lookup (fallback or direct) ─────────────────────────────────────────
 
-async def _whois_fallback(registered_domain: str) -> EnrichmentResult:
+async def _whois_fallback(
+    registered_domain: str,
+    *,
+    direct: bool = False,
+) -> EnrichmentResult:
     """
     Run WHOIS lookup in a thread executor; parse result.
     Returns an error-bearing EnrichmentResult on failure.
+
+    direct=True marks .US primary WHOIS (not an RDAP fallback) for counters.
+    Always a single query — no uncontrolled retries.
     """
     try:
         loop = asyncio.get_running_loop()
@@ -588,10 +637,11 @@ async def _whois_fallback(registered_domain: str) -> EnrichmentResult:
                     failure_detail=outcome.failure_detail,
                 ),
             ),
-            whois_fallback_used=True,
+            whois_fallback_used=not direct,
+            whois_direct_used=direct,
         )
 
-    return _parse_whois_result(outcome.data, registered_domain)
+    return _parse_whois_result(outcome.data, registered_domain, direct=direct)
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -622,7 +672,9 @@ async def enrich_domain(registered_domain: str) -> EnrichmentResult:
             "Skipping rdap.org for .US domain %s — using WHOIS directly",
             registered_domain,
         )
-        return await _whois_fallback(registered_domain)
+        # Replace incidental RDAP pacing removed by the bypass.
+        await _whois_acquire_slot()
+        return await _whois_fallback(registered_domain, direct=True)
 
     rdap_url = f"https://rdap.org/domain/{registered_domain}"
 

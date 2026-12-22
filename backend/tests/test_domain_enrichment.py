@@ -59,6 +59,7 @@ from services.domain_enrichment import (
     extract_registered_domain,
     _RDAP_MIN_INTERVAL_SECONDS,
     _RDAP_RETRY_DELAY_DEFAULT_SECONDS,
+    _WHOIS_MIN_INTERVAL_SECONDS,
 )
 from services.age_bucket import compute_age_bucket
 
@@ -69,10 +70,13 @@ from services.age_bucket import compute_age_bucket
 def mock_rdap_rate_limiter():
     """
     Prevent actual 1.1-second waits in every test that calls enrich_domain.
-    Tests in TestRdapRateLimiter override this with explicit mocks to verify
-    sleep duration and call counts.
+    Tests in TestRdapRateLimiter / TestOps01bUsWhoisReliability override these
+    with explicit mocks to verify sleep duration and call counts.
     """
-    with patch.object(domain_enrichment, "_rdap_acquire_slot", new=AsyncMock()):
+    with (
+        patch.object(domain_enrichment, "_rdap_acquire_slot", new=AsyncMock()),
+        patch.object(domain_enrichment, "_whois_acquire_slot", new=AsyncMock()),
+    ):
         yield
 
 
@@ -481,7 +485,8 @@ class TestWhoisQuerySyncStatuses:
             result = _run(enrich_domain("qbooksbc.us"))
 
         assert result.source == DomainStatusSource.WHOIS
-        assert result.whois_fallback_used is True
+        assert result.whois_direct_used is True
+        assert result.whois_fallback_used is False
         assert result.domain_hold.has_hold is True
         assert DomainHoldType.CLIENT_HOLD in result.domain_hold.hold_types
         assert "clientHold" in result.epp_status
@@ -1161,9 +1166,10 @@ class TestOps01bUsWhoisReliability:
 
     def test_us_tld_skips_rdap_bootstrap(self):
         assert _should_skip_rdap_for_tld("example.us") is True
-        assert _should_skip_rdap_for_tld("sub.example.us") is True
+        assert _should_skip_rdap_for_tld("city.ok.us") is True
         assert _should_skip_rdap_for_tld("example.com") is False
         assert _should_skip_rdap_for_tld("example.club") is False
+        assert _should_skip_rdap_for_tld("notaus.com") is False
 
     def test_us_rdap_not_called_whois_success(self):
         """ .US RDAP 404 path is bypassed; WHOIS succeeds once. """
@@ -1177,10 +1183,25 @@ class TestOps01bUsWhoisReliability:
             result = _run(enrich_domain("held-example.us"))
 
         assert result.source == DomainStatusSource.WHOIS
-        assert result.whois_fallback_used is True
+        assert result.whois_direct_used is True
+        assert result.whois_fallback_used is False
         assert result.error is None
         assert result.registrar == "GoDaddy"
         whois_mock.assert_called_once_with("held-example.us")
+        rdap_mock.assert_not_called()
+
+    def test_us_locality_suffix_uses_direct_whois(self):
+        whois_dict = _make_whois_dict(registrar="Locality Reg")
+        rdap_mock = AsyncMock(side_effect=AssertionError("RDAP must not be called for locality .US"))
+        with (
+            patch.object(domain_enrichment, "_rdap_request", new=rdap_mock),
+            patch.object(domain_enrichment, "_whois_query_sync", return_value=whois_dict),
+        ):
+            result = _run(enrich_domain("city.ok.us"))
+
+        assert result.whois_direct_used is True
+        assert result.whois_fallback_used is False
+        assert result.registrar == "Locality Reg"
         rdap_mock.assert_not_called()
 
     def test_us_whois_timeout_classified(self):
@@ -1189,13 +1210,43 @@ class TestOps01bUsWhoisReliability:
             failure_detail="TimeoutError: WHOIS timed out",
         )
         with patch.object(domain_enrichment, "_whois_query_sync", return_value=timed_out):
-            result = _run(enrich_domain("slow.us"))
+            result = _run(enrich_domain("slow-example.us"))
 
         assert result.error is not None
         assert result.error.code == "whois_timeout"
         assert "whois_timeout" in result.error.message
-        assert result.whois_fallback_used is True
+        assert result.whois_direct_used is True
+        assert result.whois_fallback_used is False
         assert result.source == DomainStatusSource.UNKNOWN
+
+    def test_bulk_us_acquires_whois_pacing_slot(self):
+        """Direct .US WHOIS must pace via _whois_acquire_slot (not RDAP slot)."""
+        whois_dict = _make_whois_dict()
+        whois_slots: list = []
+        rdap_slots: list = []
+
+        async def _whois_slot():
+            whois_slots.append("whois")
+
+        async def _rdap_slot():
+            rdap_slots.append("rdap")
+
+        with (
+            patch.object(domain_enrichment, "_whois_acquire_slot", new=_whois_slot),
+            patch.object(domain_enrichment, "_rdap_acquire_slot", new=_rdap_slot),
+            patch.object(domain_enrichment, "_whois_query_sync", return_value=whois_dict),
+            patch.object(
+                domain_enrichment,
+                "_rdap_request",
+                new=AsyncMock(side_effect=AssertionError("no RDAP")),
+            ),
+        ):
+            _run(enrich_domain("alpha-example.us"))
+            _run(enrich_domain("beta-example.us"))
+
+        assert whois_slots == ["whois", "whois"]
+        assert rdap_slots == []
+        assert _WHOIS_MIN_INTERVAL_SECONDS == 1.1
 
     def test_whois_rate_limit_classified(self):
         limited = WhoisQueryResult(
@@ -1287,11 +1338,26 @@ class TestOps01bUsWhoisReliability:
     def test_registration_hold_detection_via_whois(self):
         whois_dict = _make_whois_dict(status=["clientHold", "clientTransferProhibited"])
         with patch.object(domain_enrichment, "_whois_query_sync", return_value=whois_dict):
-            result = _run(enrich_domain("held.us"))
+            result = _run(enrich_domain("held-example.us"))
 
         assert result.domain_hold.has_hold is True
         assert DomainHoldType.CLIENT_HOLD in result.domain_hold.hold_types
         assert result.source == DomainStatusSource.WHOIS
+        assert result.whois_direct_used is True
+
+    def test_server_hold_detection_via_whois_fallback(self):
+        whois_dict = _make_whois_dict(status=["serverHold"])
+        mock_404 = _make_rdap_response(404)
+        with (
+            patch.object(domain_enrichment, "_rdap_request", new=AsyncMock(return_value=mock_404)),
+            patch.object(domain_enrichment, "_whois_query_sync", return_value=whois_dict),
+        ):
+            result = _run(enrich_domain("serverheld.example"))
+
+        assert result.domain_hold.has_hold is True
+        assert DomainHoldType.SERVER_HOLD in result.domain_hold.hold_types
+        assert result.whois_fallback_used is True
+        assert result.whois_direct_used is False
 
     def test_failed_refresh_preserves_existing_registration_evidence(self):
         from models import MdiError
@@ -1382,10 +1448,48 @@ class TestOps01bUsWhoisReliability:
         ):
             _run(_enrich_items(job))
 
-        assert job.whois_fallback_attempted_count == 2  # good + fail .us
-        assert job.whois_fallback_count == 1  # good-example.us success
-        assert job.whois_fallback_failed_count == 1  # fail-example.us
-        assert job.rdap_enriched_count == 2  # WHOIS success + rdap.com RDAP
-        assert job.rdap_failed_count == 1  # fail-example.us
+        # .US uses direct WHOIS counters — not fallback / not RDAP HTTP failure labels
+        assert job.whois_direct_attempted_count == 2  # good + fail .us
+        assert job.whois_direct_count == 1  # good-example.us success
+        assert job.whois_direct_failed_count == 1  # fail-example.us
+        assert job.whois_fallback_attempted_count == 0
+        assert job.whois_fallback_count == 0
+        assert job.whois_fallback_failed_count == 0
+        assert job.rdap_enriched_count == 2  # aggregate: WHOIS success + rdap.com
+        assert job.rdap_failed_count == 1  # aggregate ultimate failure
         assert job.results["good-example.us"].registrar == "OK Reg"
         assert job.results["rdap.com"].registrar == "Test Registrar LLC"
+
+    def test_non_us_whois_fallback_counters(self):
+        import time
+        from services.job_store import InMemoryJob
+        from services.job_processor import _enrich_items
+
+        job = InMemoryJob(
+            job_id="ops01c-fallback-counters",
+            submitted_at=time.time(),
+            status="running",
+        )
+        item = MdiResultItem(
+            input_original="fallback.org",
+            input_normalized="fallback.org",
+            input_type=InputType.DOMAIN,
+            position=1,
+            processing_status=MdiProcessingStatus.PENDING,
+        )
+        job.results["fallback.org"] = item
+        job.item_order.append("fallback.org")
+
+        mock_404 = _make_rdap_response(404)
+        whois_dict = _make_whois_dict(registrar="Fallback Reg")
+        with (
+            patch.object(domain_enrichment, "_rdap_request", new=AsyncMock(return_value=mock_404)),
+            patch.object(domain_enrichment, "_whois_query_sync", return_value=whois_dict),
+        ):
+            _run(_enrich_items(job))
+
+        assert job.whois_fallback_attempted_count == 1
+        assert job.whois_fallback_count == 1
+        assert job.whois_direct_attempted_count == 0
+        assert job.whois_direct_count == 0
+        assert job.rdap_enriched_count == 1

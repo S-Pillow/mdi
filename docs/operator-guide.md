@@ -14,7 +14,8 @@ MDI (Malicious Domain Identifier) is a **triage and support tool** for reviewing
 domains and URLs submitted by operators. For each accepted item, MDI may:
 
 - Validate and normalize input
-- Enrich registered domains via RDAP/WHOIS (domain age, registrar, hold status)
+- Enrich registered domains via RDAP/WHOIS (domain age, registrar, hold status).
+  `.US` domains use direct WHOIS (rdap.org skipped); other TLDs keep RDAP→WHOIS fallback.
 - Query VirusTotal (VT) for malicious/suspicious engine counts
 - Run optional live URL checks on flagged items
 - Classify items into triage buckets with recommended actions
@@ -293,14 +294,15 @@ severity, category). The UI shows severity badges — **ERROR**, **WARNING**,
 | Severity | Meaning | What to do |
 |---|---|---|
 | **error** | Blocking failure; primary evidence incomplete | Retry later, Refresh/Scan if eligible, or contact admin |
-| **warning** | Partial evidence (WHOIS, live check, scan pending) | Review context; VT triage may still be valid |
+| **warning** | Partial evidence (WHOIS/`whois_*`, live check, scan pending) | Review context; VT triage may still be valid. Enrichment failures do not erase prior registration fields on refresh. |
 | **skip** | Intentional non-processing (hold, quota, unsupported scan) | Not a failure — usually no action |
 | **info** | Operational notice (auto-rescan ineligible) | Read and continue |
 
 **Skips are not failures.** Warnings do **not** automatically force an ERROR
 triage bucket when VT succeeded.
 
-For `whois_failed` / RDAP-WHOIS warnings on upload rows, preserved spreadsheet
+For `whois_failed` / `whois_timeout` / `whois_rate_limited` / `whois_empty_response` /
+`whois_parse_failed` / RDAP-WHOIS warnings on upload rows, preserved spreadsheet
 metadata (created date, registrar, etc.) may still be shown. The UI clarifies when
 live lookup failed but existing metadata remains available — this is not a total
 row or upload failure.

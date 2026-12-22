@@ -64,6 +64,9 @@ def _history_line(**overrides) -> str:
         "whois_fallback_count": 1,
         "whois_fallback_attempted_count": 2,
         "whois_fallback_failed_count": 1,
+        "whois_direct_count": 3,
+        "whois_direct_attempted_count": 4,
+        "whois_direct_failed_count": 1,
         "live_check_count": 4,
         "live_check_skipped_count": 1,
         "live_check_error_count": 1,
@@ -195,6 +198,9 @@ class TestDashboardEndpoint:
         assert win["whois_fallback_count"] == 1
         assert win["whois_fallback_attempted_count"] == 2
         assert win["whois_fallback_failed_count"] == 1
+        assert win["whois_direct_count"] == 3
+        assert win["whois_direct_attempted_count"] == 4
+        assert win["whois_direct_failed_count"] == 1
         assert win["live_check_count"] == 4
         assert win["auto_rescan_attempted_count"] == 1
 

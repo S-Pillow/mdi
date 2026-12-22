@@ -299,22 +299,34 @@ async def _enrich_items(job: job_store.InMemoryJob) -> None:
             job.results[normalized] = result.model_copy(update=updates)
             result = job.results[normalized]
 
-        # Track enrichment stats (counts only).
-        # Compatibility:
-        #   rdap_enriched_count  — ultimate enrichment success (RDAP or WHOIS)
-        #   rdap_failed_count    — ultimate enrichment failure (non-fatal)
-        #   whois_fallback_count — successful WHOIS enrichments
-        # OPS-01B additions (default 0 for older clients):
-        #   whois_fallback_attempted_count / whois_fallback_failed_count
-        if enrichment.whois_fallback_used:
-            job.whois_fallback_attempted_count += 1
-        if enrichment.error is not None:
-            job.rdap_failed_count += 1
-            if enrichment.whois_fallback_used:
-                job.whois_fallback_failed_count += 1
+        # Track enrichment stats (item-level counts; cache reuse still counts
+        # per item). Upstream WHOIS/RDAP requests are ≤ unique registered domains.
+        #
+        # Aggregates (historical names; API-compatible):
+        #   rdap_enriched_count — ultimate enrichment success (RDAP or WHOIS)
+        #   rdap_failed_count   — ultimate enrichment failure (non-fatal; not
+        #                         necessarily an RDAP HTTP failure)
+        # Path-specific:
+        #   whois_fallback_* — WHOIS after an RDAP attempt failed
+        #   whois_direct_*   — primary WHOIS (.US skip-rdap.org); not a fallback
+        if enrichment.whois_direct_used:
+            job.whois_direct_attempted_count += 1
+            if enrichment.error is not None:
+                job.whois_direct_failed_count += 1
+                job.rdap_failed_count += 1
+            else:
+                job.whois_direct_count += 1
+                job.rdap_enriched_count += 1
         elif enrichment.whois_fallback_used:
-            job.whois_fallback_count += 1
-            job.rdap_enriched_count += 1
+            job.whois_fallback_attempted_count += 1
+            if enrichment.error is not None:
+                job.whois_fallback_failed_count += 1
+                job.rdap_failed_count += 1
+            else:
+                job.whois_fallback_count += 1
+                job.rdap_enriched_count += 1
+        elif enrichment.error is not None:
+            job.rdap_failed_count += 1
         else:
             job.rdap_enriched_count += 1
 
@@ -730,6 +742,9 @@ def _write_history(
         whois_fallback_count=job.whois_fallback_count,
         whois_fallback_attempted_count=job.whois_fallback_attempted_count,
         whois_fallback_failed_count=job.whois_fallback_failed_count,
+        whois_direct_count=job.whois_direct_count,
+        whois_direct_attempted_count=job.whois_direct_attempted_count,
+        whois_direct_failed_count=job.whois_direct_failed_count,
         hold_detected_by_enrichment_count=job.hold_detected_by_enrichment_count,
         enrichment_skipped_uploaded_hold_count=job.enrichment_skipped_uploaded_hold_count,
         live_check_count=job.live_check_count,
