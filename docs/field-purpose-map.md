@@ -760,14 +760,27 @@ identical age bucket rules.
 
 ### RDAP/WHOIS lookup strategy
 
-1. **RDAP primary** — `GET https://rdap.org/domain/{registered_domain}`, timeout 10 s
+0. **`.US` direct WHOIS (OPS-01B/C)** — for registered domains whose public
+   suffix is `us` or ends with `.us` (includes locality names such as
+   `example.ok.us`): skip `rdap.org` (observed permanent 404s) and query WHOIS
+   once. Pace via `_whois_acquire_slot` (1.1 s) so bulk `.US` input does not
+   lose the incidental pacing previously supplied by the RDAP limiter. This is
+   **MDI-local pacing only** — not a cross-application WHOIS quota.
+1. **RDAP primary (non-`.US`)** — `GET https://rdap.org/domain/{registered_domain}`, timeout 10 s
    - 200: parse → return
    - 404: WHOIS fallback
    - 429: retry once after 5 s → WHOIS fallback
    - 5xx / timeout / network error: WHOIS fallback
 2. **WHOIS fallback** — blocking call in thread executor via `whois.query()`
+   (one query; no uncontrolled retries)
    - Failure: return `EnrichmentResult(error=MdiError(...))` with `source=UNKNOWN`
-3. Both fail: non-fatal error; item proceeds to VT with UNKNOWN fields
+3. Enrichment failure (any path): non-fatal; item proceeds to VT. Failed
+   refreshes append the error only and **do not erase** existing registration
+   evidence already on the result.
+
+**WHOIS failure codes (sanitized; no raw WHOIS body / contacts):**
+`whois_timeout`, `whois_rate_limited`, `whois_empty_response`,
+`whois_parse_failed`, `whois_failed` (not-found / command / unexpected).
 
 ### Field mapping
 
@@ -863,12 +876,26 @@ returns 429, enrichment falls through to WHOIS or returns a structured error.
 Enrichment adds **counts only** to `vt_usage_history.jsonl`. No raw domain names,
 registrar names, nameservers, or EPP status values are ever written.
 
-New count fields in history records:
-- `rdap_enriched_count` — items successfully enriched via RDAP or WHOIS
-- `rdap_failed_count` — items where both RDAP and WHOIS failed
-- `whois_fallback_count` — items where RDAP failed but WHOIS succeeded
-- `hold_detected_by_enrichment_count` — items where live RDAP/WHOIS found a hold
-- `enrichment_skipped_uploaded_hold_count` — items skipped because upload already confirmed hold
+New count fields in history records (item-level; cached enrichment reuse still
+counts per item — upstream requests are ≤ unique registered domains):
+
+| Counter | Meaning |
+|---|---|
+| `rdap_enriched_count` | **Aggregate** ultimate enrichment success (RDAP **or** WHOIS). Historical name. |
+| `rdap_failed_count` | **Aggregate** ultimate enrichment failure (non-fatal). Does **not** imply an RDAP HTTP failure occurred (e.g. direct `.US` WHOIS failure still increments this). |
+| `whois_fallback_count` | WHOIS **fallback** successes only (RDAP was attempted and failed, then WHOIS succeeded) |
+| `whois_fallback_attempted_count` | Items where WHOIS ran after an RDAP attempt failed |
+| `whois_fallback_failed_count` | WHOIS fallback attempted but returned no usable fields |
+| `whois_direct_count` | Direct WHOIS successes (`.US` primary path; **not** a fallback) |
+| `whois_direct_attempted_count` | Items where direct WHOIS (`.US` primary path) was used |
+| `whois_direct_failed_count` | Direct WHOIS failures |
+| `hold_detected_by_enrichment_count` | Items where live RDAP/WHOIS found a hold |
+| `enrichment_skipped_uploaded_hold_count` | Items skipped because upload already confirmed hold |
+
+**Compatibility:** older stored jobs / history rows missing the new fields
+default to `0`. Dashboard “RDAP/WHOIS” card uses `rdap_enriched_count` alone
+(do not sum with `whois_fallback_count` — that double-counts).
+Direct `.US` WHOIS must **not** be counted as `whois_fallback_*`.
 
 ### `mdi_latest_job.json` impact
 

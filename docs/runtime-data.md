@@ -615,10 +615,13 @@ permissions and is excluded from git via `.gitignore`.
 MDI-11 adds five new count fields to each history record. **No raw domain names,
 registrar names, nameservers, or EPP status strings are ever written** to this file.
 
-New count-only fields per record:
-- `rdap_enriched_count` — number of items enriched via RDAP or WHOIS
-- `rdap_failed_count` — number of items where both RDAP and WHOIS failed
-- `whois_fallback_count` — number of items where RDAP failed but WHOIS succeeded
+Count-only fields per record (item-level; see field-purpose map for full
+semantics). Missing keys on older rows default to `0` at read time:
+
+- `rdap_enriched_count` — aggregate ultimate enrichment successes (RDAP or WHOIS)
+- `rdap_failed_count` — aggregate ultimate enrichment failures (historical name; not necessarily an RDAP HTTP failure)
+- `whois_fallback_count` / `whois_fallback_attempted_count` / `whois_fallback_failed_count` — RDAP→WHOIS fallback path only
+- `whois_direct_count` / `whois_direct_attempted_count` / `whois_direct_failed_count` — `.US` direct WHOIS path (OPS-01B/C)
 - `hold_detected_by_enrichment_count` — items where live hold caused VT skip
 - `enrichment_skipped_uploaded_hold_count` — items whose hold was already confirmed by upload
 
@@ -628,8 +631,8 @@ MDI-11 introduces two new external service dependencies for live job runs:
 
 | Service | URL | Purpose | Failure behavior |
 |---|---|---|---|
-| rdap.org | `https://rdap.org/domain/{domain}` | RDAP lookups | Non-fatal; WHOIS fallback |
-| WHOIS (system) | N/A (subprocess) | Fallback if RDAP fails | Non-fatal; item proceeds to VT |
+| rdap.org | `https://rdap.org/domain/{domain}` | RDAP lookups (non-`.US`) | Non-fatal; WHOIS fallback |
+| WHOIS (system) | N/A (subprocess) | Fallback if RDAP fails; **primary** for `.US` (skip rdap.org) | Non-fatal; item proceeds to VT; classified `whois_*` codes |
 
 These services are used **only during `process_job()` execution** — not during:
 - `POST /api/mdi/jobs/estimate` (pure estimate, no enrichment)

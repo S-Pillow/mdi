@@ -55,6 +55,11 @@ class InMemoryJob:
     rdap_enriched_count: int = 0
     rdap_failed_count: int = 0
     whois_fallback_count: int = 0
+    whois_fallback_attempted_count: int = 0
+    whois_fallback_failed_count: int = 0
+    whois_direct_count: int = 0
+    whois_direct_attempted_count: int = 0
+    whois_direct_failed_count: int = 0
     hold_detected_by_enrichment_count: int = 0
     enrichment_skipped_uploaded_hold_count: int = 0
     # ── MDI-12 live-check counters (metadata-only — counts only, no URLs or IPs) ──

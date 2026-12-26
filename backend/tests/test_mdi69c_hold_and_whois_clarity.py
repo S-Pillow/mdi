@@ -168,10 +168,10 @@ class TestWhoisFailureClarity:
             result = _run(enrich_domain("orlvexa.vu"))
 
         assert result.error is not None
-        assert result.error.code == "whois_failed"
+        assert result.error.code == "whois_empty_response"
         assert "orlvexa.vu" in result.error.message
         assert "normalization succeeded" in result.error.message
-        assert "parse" not in result.error.message.lower() or "normalization succeeded" in result.error.message
+        assert "whois_empty_response" in result.error.message or "whois_empty" in result.error.message
         assert result.registrar is None
         assert result.created_at is None
 
@@ -212,7 +212,10 @@ class TestWhoisFailureClarity:
         assert extract_registered_domain(url, InputType.URL) == "orlvexa.vu"
         assert result.registrar is None
         assert result.created_at is None
-        whois_err = next(e for e in (result.errors or []) if e.code == "whois_failed")
+        whois_err = next(
+            e for e in (result.errors or [])
+            if e.code in {"whois_failed", "whois_empty_response"}
+        )
         assert "orlvexa.vu" in whois_err.message
         assert "normalization succeeded" in whois_err.message
         assert "failed to parse" not in whois_err.message.lower()

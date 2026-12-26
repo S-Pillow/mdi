@@ -168,6 +168,38 @@ After editing nginx config:
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
+## OPS-01C release preparation (not deployed)
+
+Corrective branch `fix/ops-01b-us-whois-reliability` prepares `.US` direct WHOIS
+routing, classified `whois_*` errors, separated direct vs fallback counters, and
+MDI-local WHOIS pacing. **Do not mark deployed / production-verified until an
+authorized deploy ticket completes.**
+
+Proposed backend(+frontend) deploy outline (execute only after Prompt Agent /
+operator approval; follow [Production Runbook](../runbooks/mdi-production-runbook.md)):
+
+1. Confirm release revision SHA on the approved branch / `main` merge.
+2. Capture production drift: `GET /api/mdi/version` → `build_info.commit` and
+   SHA256 of `/opt/mdi/backend/services/domain_enrichment.py` (and other touched
+   files) vs git tree.
+3. Backup affected runtime files + marker:
+   `cp -a /opt/mdi/backend/services/{domain_enrichment,job_processor,job_store,job_persistence,quota_writer,dashboard,export_service,error_taxonomy}.py`
+   plus `models.py`, `routers/mdi.py`, and `/opt/mdi/backend/build_info.json` into
+   a timestamped backup under `/root/backups/` or `/opt/mdi/backups/`.
+4. Frontend backup if shipping `App.jsx` bundle: `cp -r /var/www/html/tools/mdi /var/www/html/tools/mdi.bak-$(date +%Y%m%d-%H%M%S)`.
+5. rsync approved tree to `/opt/mdi/` (exclude `.git`, `venv`, secrets); preserve
+   `mdi:mdi` ownership; **do not** touch shared `vt_usage*` / lock files.
+6. Write `build_info.json` (commit/branch/UTC) then `chown mdi:mdi`.
+7. Restart **`mdi-backend.service` only** (no nginx reload; no VT Bulk restart;
+   do not re-enable retired WHOIS units).
+8. GET-only smoke (0 VT quota): health, version, usage, dashboard, jobs/latest,
+   `/tools/mdi/`.
+9. Separate operator functional validation (`.US` + non-`.US` job) is **not**
+   part of deploy smoke.
+
+Rollback: restore backed-up backend files + prior `build_info.json`, restore
+frontend bak if needed, restart `mdi-backend` only.
+
 ## Rollback
 
 ### Frontend

@@ -1207,7 +1207,22 @@ class JobStatusResponse(BaseModel):
         0, description="[display] Items where RDAP/WHOIS enrichment failed (non-fatal)."
     )
     whois_fallback_count: int = Field(
-        0, description="[display] Items where WHOIS fallback was used instead of RDAP."
+        0, description="[display] Items where RDAP failed and WHOIS fallback succeeded."
+    )
+    whois_fallback_attempted_count: int = Field(
+        0, description="[display] Items where WHOIS ran after an RDAP attempt failed."
+    )
+    whois_fallback_failed_count: int = Field(
+        0, description="[display] Items where WHOIS fallback ran but returned no usable fields."
+    )
+    whois_direct_count: int = Field(
+        0, description="[display] Items where direct WHOIS (.US primary path) succeeded."
+    )
+    whois_direct_attempted_count: int = Field(
+        0, description="[display] Items where direct WHOIS (.US primary path) was used."
+    )
+    whois_direct_failed_count: int = Field(
+        0, description="[display] Items where direct WHOIS (.US primary path) failed."
     )
     hold_detected_by_enrichment_count: int = Field(
         0, description="[display] Items where live RDAP/WHOIS detected a domain hold."

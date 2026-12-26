@@ -135,7 +135,11 @@ Columns: **Category · Example codes · Severity · Meaning · User-visible resu
 
 | Category | Codes | Sev | Meaning | User-visible | Action | Retry? | Quota | Notes |
 |---|---|---|---|---|---|---|---|---|
-| `rdap_whois` | `whois_failed` | warning | RDAP and WHOIS both failed | Amber warning; age may be unknown | Proceed with VT; note missing age | Optional | 0 | Does not force ERROR if VT OK |
+| `rdap_whois` | `whois_failed` | warning | WHOIS not-found / command / unexpected failure (after RDAP miss or on `.US` direct path) | Amber warning; age may be unknown | Proceed with VT; note missing age | Optional | 0 | Does not force ERROR if VT OK |
+| `rdap_whois` | `whois_timeout` | warning | WHOIS timed out | Amber warning | Proceed with VT; optional later refresh | Optional | 0 | Sanitized detail only |
+| `rdap_whois` | `whois_rate_limited` | warning | WHOIS throttled / rate-limited | Amber warning | Retry later; avoid bulk bursts | Optional | 0 | MDI paces direct `.US` WHOIS at 1.1 s |
+| `rdap_whois` | `whois_empty_response` | warning | WHOIS returned no usable registration fields | Amber warning | Proceed with VT | Optional | 0 | |
+| `rdap_whois` | `whois_parse_failed` | warning | WHOIS parse / date-format failure | Amber warning | Proceed with VT | Optional | 0 | No raw WHOIS body logged |
 | `rdap_whois` | `enrichment_error` | warning | Enrichment subsystem error | Amber warning | Same as whois_failed | Optional | 0 | |
 | `rdap_whois` | `not_found` | warning | Domain not in RDAP/WHOIS | Partial age context | Verify domain validity | Optional | 0 | TLD/registry dependent |
 
